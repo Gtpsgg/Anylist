@@ -1,0 +1,160 @@
+name: 2 - Build APK
+
+# Simpan sebagai: .github/workflows/build-apk.yml
+# Jalankan: tab Actions -> "2 - Build APK" -> Run workflow -> pilih jenis build.
+#
+# Release memakai keystore dari GitHub Secrets (opsional):
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+# Tanpa secrets, workflow membuat kunci sementara agar APK rilis tetap bisa diinstal.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Jenis build"
+        type: choice
+        default: debug
+        options:
+          - debug
+          - release
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cek source ada
+        run: test -f gradlew || (echo "gradlew tidak ditemukan. Jalankan workflow 1 - Unzip Source dulu." && exit 1)
+
+      # Submodule tidak ikut di ZIP, jadi ambil manual bila foldernya kosong.
+      - name: Fetch submodules
+        run: |
+          if [ -z "$(ls -A metroproto 2>/dev/null)" ]; then
+            rm -rf metroproto
+            git clone --depth 1 https://github.com/MetrolistGroup/metroproto.git metroproto
+          fi
+          if [ -z "$(ls -A opusDecoder/src/main/jni/libopus 2>/dev/null)" ]; then
+            rm -rf opusDecoder/src/main/jni/libopus
+            git clone --depth 1 https://github.com/xiph/opus.git opusDecoder/src/main/jni/libopus
+          fi
+
+      - name: Set up JDK 25 (Temurin)
+        id: jdk_temurin
+        uses: actions/setup-java@v4
+        continue-on-error: true
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Set up JDK 25 (Zulu, cadangan)
+        if: steps.jdk_temurin.outcome == 'failure'
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 25
+
+      # Runner GitHub sudah membawa Android SDK; cukup terima lisensinya.
+      - name: Accept Android SDK licenses
+        run: |
+          SDKM=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKM" ]; then
+            yes | "$SDKM" --licenses > /dev/null || true
+          else
+            echo "sdkmanager tidak ditemukan; Gradle akan mencoba mengunduh SDK sendiri."
+          fi
+          java -version
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare release signing
+        if: env.BUILD_TYPE != 'debug'
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KS_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$KS"
+            echo "Memakai keystore dari GitHub Secrets."
+          else
+            echo "::warning::Secrets keystore belum diisi. Memakai kunci sementara: APK rilis ini tidak bisa menimpa instalasi dari build lain (tanda tangan berbeda). Isi 4 secrets ANDROID_KEYSTORE_* agar tanda tangan tetap sama."
+            KS_PASS="anylist-temp-$(date +%s)"
+            KS_ALIAS="anylist"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$KS" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Anylist, O=Gtpsgg, C=ID"
+          fi
+          echo "::add-mask::$KS_PASS"
+          echo "::add-mask::$KEY_PASS"
+          {
+            echo "KEYSTORE_PATH=$KS"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$KS_ALIAS"
+            echo "KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build APK (${{ env.BUILD_TYPE }})
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          case "$BUILD_TYPE" in
+            release) TASKS=":androidApp:assembleStandardRelease" ;;
+            both)    TASKS=":androidApp:assembleStandardDebug :androidApp:assembleStandardRelease" ;;
+            *)       TASKS=":androidApp:assembleStandardDebug" ;;
+          esac
+          echo "Gradle tasks: $TASKS"
+          ./gradlew $TASKS --no-daemon --no-configuration-cache --warning-mode all \
+            "-Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+UseParallelGC -Dfile.encoding=UTF-8" 2>&1 | tee build.log
+
+      # Ringkasan tampil di halaman run, jadi gampang disalin kalau ada yang perlu diperbaiki.
+      - name: Ringkasan error dan warning
+        if: always()
+        run: |
+          BT='```'
+          {
+            echo "### Ringkasan build ($BUILD_TYPE)"
+            echo
+            echo "Error: $(grep -c -E '^e: ' build.log || true) | Warning Kotlin: $(grep -c -E '^w: ' build.log || true)"
+            echo
+            echo "#### Error"
+            echo "$BT"
+            grep -E '^e: |What went wrong|Execution failed|error:|R8:|Missing class' -A3 build.log | head -120 || true
+            echo "$BT"
+            echo
+            echo "#### Warning Kotlin"
+            echo "$BT"
+            grep -E '^w: ' build.log | sed -E 's#file:///[^ ]*/work/[^/]*/[^/]*/##' | sort -u | head -200 || true
+            echo "$BT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anylist-${{ env.BUILD_TYPE }}-apk
+          path: |
+            androidApp/build/outputs/apk/standard/debug/*.apk
+            androidApp/build/outputs/apk/standard/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
